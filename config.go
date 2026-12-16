@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -14,11 +16,25 @@ type Config struct {
 	EbayRefreshToken string
 	EbayEnv          string // "sandbox" or "production"
 	DataDir          string // Base folder for dump/processing/drafts/published
+	DumpDir          string // Optional custom dump folder (defaults to DataDir/dump, or Pictures/GoList Dump on Windows)
 }
 
 // LoadConfig loads configuration from environment variables and optional .env file.
 func LoadConfig() Config {
 	loadDotEnv(".env")
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		if exeDir != "." {
+			loadDotEnv(filepath.Join(exeDir, ".env"))
+		}
+	}
+
+	defaultDump := ""
+	if runtime.GOOS == "windows" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			defaultDump = filepath.Join(home, "Pictures", "GoList Dump")
+		}
+	}
 
 	cfg := Config{
 		GeminiAPIKey:     getEnv("GEMINI_API_KEY", ""),
@@ -28,6 +44,7 @@ func LoadConfig() Config {
 		EbayRefreshToken: getEnv("EBAY_REFRESH_TOKEN", ""),
 		EbayEnv:          getEnv("EBAY_ENV", "sandbox"),
 		DataDir:          getEnv("DATA_DIR", "./data"),
+		DumpDir:          getEnv("DUMP_DIR", defaultDump),
 	}
 
 	return cfg

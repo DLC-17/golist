@@ -97,3 +97,83 @@ func TestBatchLifecycle(t *testing.T) {
 		t.Fatalf("expected 0 drafts and 1 published, got %+v", status)
 	}
 }
+
+func TestCustomDumpDir(t *testing.T) {
+	tempBase, err := os.MkdirTemp("", "golist_base_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempBase)
+
+	tempDump, err := os.MkdirTemp("", "golist_custom_dump_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDump)
+
+	bm, err := NewBatchManager(tempBase, tempDump)
+	if err != nil {
+		t.Fatalf("failed to create BatchManager with custom dump: %v", err)
+	}
+
+	if bm.DumpDir() != tempDump {
+		t.Fatalf("expected DumpDir to be %s, got %s", tempDump, bm.DumpDir())
+	}
+
+	batchName := "custom_batch"
+	batchPath := filepath.Join(tempDump, batchName)
+	if err := os.MkdirAll(batchPath, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(batchPath, "item.jpg"), []byte("data"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dumps, err := bm.ListDumpBatches()
+	if err != nil || len(dumps) != 1 || dumps[0] != batchName {
+		t.Fatalf("failed to list custom dump batches: %v", dumps)
+	}
+
+	procDir, err := bm.StartBatch(batchName)
+	if err != nil {
+		t.Fatalf("failed to start batch from custom dump: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(procDir, "item.jpg")); err != nil {
+		t.Fatalf("file not found in procDir: %v", err)
+	}
+}
+
+func TestEnsureDirectoriesOnStart(t *testing.T) {
+	tempRoot, err := os.MkdirTemp("", "golist_ensure_test_*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempRoot)
+
+	baseDir := filepath.Join(tempRoot, "nested", "data")
+	dumpDir := filepath.Join(tempRoot, "nested", "Pictures", "GoList Dump")
+
+	// Neither baseDir nor dumpDir exist yet
+	bm, err := NewBatchManager(baseDir, dumpDir)
+	if err != nil {
+		t.Fatalf("NewBatchManager failed: %v", err)
+	}
+
+	dirsToCheck := []string{
+		baseDir,
+		dumpDir,
+		bm.ProcessingDir(),
+		bm.DraftsDir(),
+		bm.PublishedDir(),
+	}
+
+	for _, d := range dirsToCheck {
+		info, err := os.Stat(d)
+		if err != nil {
+			t.Fatalf("directory was not generated on start: %s (%v)", d, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("expected %s to be a directory", d)
+		}
+	}
+}

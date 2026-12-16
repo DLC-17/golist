@@ -29,7 +29,7 @@ func main() {
 	}))
 	slog.SetDefault(logger)
 
-	bm, err := NewBatchManager(cfg.DataDir)
+	bm, err := NewBatchManager(cfg.DataDir, cfg.DumpDir)
 	if err != nil {
 		slog.Error("failed to initialize batch manager", "error", err)
 		os.Exit(1)
@@ -239,7 +239,7 @@ func handleReview(bm *BatchManager, args []string) {
 		if editor == "" {
 			editor = "nano"
 		}
-		draftFile := filepath.Join(bm.DraftsDir(), batchID, "item.json")
+		draftFile := bm.DraftFilePath(batchID)
 		cmd := exec.Command(editor, draftFile)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout

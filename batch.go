@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -27,11 +29,24 @@ type ItemDraft struct {
 
 type BatchManager struct {
 	baseDir string
+	dumpDir string
 }
 
-func NewBatchManager(baseDir string) (*BatchManager, error) {
+func NewBatchManager(baseDir string, customDumpDir ...string) (*BatchManager, error) {
 	bm := &BatchManager{baseDir: baseDir}
+	if len(customDumpDir) > 0 && strings.TrimSpace(customDumpDir[0]) != "" {
+		bm.dumpDir = strings.TrimSpace(customDumpDir[0])
+	}
+	if err := bm.EnsureDirectories(); err != nil {
+		return nil, err
+	}
+	return bm, nil
+}
+
+// EnsureDirectories verifies and creates all required pipeline directories if not present on the system.
+func (bm *BatchManager) EnsureDirectories() error {
 	dirs := []string{
+		bm.baseDir,
 		bm.DumpDir(),
 		bm.ProcessingDir(),
 		bm.DraftsDir(),
@@ -39,20 +54,66 @@ func NewBatchManager(baseDir string) (*BatchManager, error) {
 	}
 	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0755); err != nil {
-			return nil, fmt.Errorf("failed to create directory %s: %w", d, err)
+			return fmt.Errorf("failed to create directory %s: %w", d, err)
 		}
 	}
-	return bm, nil
+
+	// If a custom dumpDir is configured, ensure local baseDir/dump also exists or links to it
+	localDump := filepath.Join(bm.baseDir, "dump")
+	if bm.dumpDir != "" && filepath.Clean(bm.dumpDir) != filepath.Clean(localDump) {
+		if _, err := os.Stat(localDump); os.IsNotExist(err) {
+			if err := createDirLink(localDump, bm.dumpDir); err != nil {
+				_ = os.MkdirAll(localDump, 0755)
+			}
+		}
+	}
+	return nil
 }
 
-func (bm *BatchManager) DumpDir() string       { return filepath.Join(bm.baseDir, "dump") }
+func createDirLink(link, target string) error {
+	if runtime.GOOS == "windows" {
+		cmd := exec.Command("cmd", "/c", "mklink", "/J", link, target)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("%w: %s", err, string(out))
+		}
+		return nil
+	}
+	return os.Symlink(target, link)
+}
+
+func (bm *BatchManager) DumpDir() string {
+	if bm.dumpDir != "" {
+		return bm.dumpDir
+	}
+	return filepath.Join(bm.baseDir, "dump")
+}
 func (bm *BatchManager) ProcessingDir() string { return filepath.Join(bm.baseDir, "processing") }
 func (bm *BatchManager) DraftsDir() string     { return filepath.Join(bm.baseDir, "drafts") }
 func (bm *BatchManager) PublishedDir() string  { return filepath.Join(bm.baseDir, "published") }
 
 // ListDumpBatches returns pending folders inside dump/
 func (bm *BatchManager) ListDumpBatches() ([]string, error) {
+	bm.autoBundleLooseImages()
 	return listSubdirs(bm.DumpDir())
+}
+
+func (bm *BatchManager) autoBundleLooseImages() {
+	entries, err := os.ReadDir(bm.DumpDir())
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			ext := strings.ToLower(filepath.Ext(e.Name()))
+			if ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" {
+				baseName := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+				targetDir := filepath.Join(bm.DumpDir(), "batch_"+baseName)
+				if err := os.MkdirAll(targetDir, 0755); err == nil {
+					_ = os.Rename(filepath.Join(bm.DumpDir(), e.Name()), filepath.Join(targetDir, e.Name()))
+				}
+			}
+		}
+	}
 }
 
 // ListDrafts returns batches currently in drafts/
@@ -70,18 +131,54 @@ func (bm *BatchManager) StartBatch(batchName string) (string, error) {
 	src := filepath.Join(bm.DumpDir(), batchName)
 	dst := filepath.Join(bm.ProcessingDir(), batchName)
 	if err := os.Rename(src, dst); err != nil {
-		return "", fmt.Errorf("failed to move batch to processing: %w", err)
+		if fallbackErr := moveDirFallback(src, dst); fallbackErr != nil {
+			return "", fmt.Errorf("failed to move batch to processing: %w (fallback error: %v)", err, fallbackErr)
+		}
 	}
 	return dst, nil
 }
 
-// CompleteDraft moves processing/<batchName> to drafts/<batchName> and saves item.json
+func moveDirFallback(src, dst string) error {
+	if err := copyDir(src, dst); err != nil {
+		return err
+	}
+	return os.RemoveAll(src)
+}
+
+func (bm *BatchManager) MetadataDir() string {
+	d := filepath.Join(bm.baseDir, ".metadata")
+	_ = os.MkdirAll(d, 0755)
+	return d
+}
+
+func (bm *BatchManager) DraftFilePath(batchName string) string {
+	metaPath := filepath.Join(bm.MetadataDir(), batchName+".json")
+	if _, err := os.Stat(metaPath); err == nil {
+		return metaPath
+	}
+	for _, parent := range []string{bm.DraftsDir(), bm.PublishedDir()} {
+		for _, name := range []string{"item.json", ".item.json"} {
+			p := filepath.Join(parent, batchName, name)
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+	}
+	return metaPath
+}
+
+// CompleteDraft moves processing/<batchName> to drafts/<batchName> and saves listing previews without polluting the batch with item.json
 func (bm *BatchManager) CompleteDraft(batchName string, draft *ItemDraft) error {
 	src := filepath.Join(bm.ProcessingDir(), batchName)
 	dst := filepath.Join(bm.DraftsDir(), batchName)
+	if _, err := os.Stat(dst); err == nil {
+		dst = filepath.Join(bm.DraftsDir(), fmt.Sprintf("%s_%s", batchName, time.Now().Format("20060102_150405")))
+	}
 
 	if err := os.Rename(src, dst); err != nil {
-		return fmt.Errorf("failed to move batch to drafts: %w", err)
+		if fallbackErr := moveDirFallback(src, dst); fallbackErr != nil {
+			return fmt.Errorf("failed to move batch to drafts: %w (fallback error: %v)", err, fallbackErr)
+		}
 	}
 
 	draft.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
@@ -92,21 +189,95 @@ func (bm *BatchManager) CompleteDraft(batchName string, draft *ItemDraft) error 
 		draft.Status = "DRAFT_PENDING_REVIEW"
 	}
 
-	// Update image paths relative to draft folder
-	draftPath := filepath.Join(dst, "item.json")
+	// Save internal structured metadata in .metadata/ rather than placing raw item.json inside the user's batch folder
+	metaPath := filepath.Join(bm.MetadataDir(), batchName+".json")
 	data, err := json.MarshalIndent(draft, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to encode draft json: %w", err)
 	}
-	return os.WriteFile(draftPath, data, 0644)
+	if err := os.WriteFile(metaPath, data, 0644); err != nil {
+		return err
+	}
+
+	// Generate clean human-readable preview and summary inside the batch
+	writeDraftPreviews(dst, draft)
+	return nil
 }
 
-// LoadDraft loads item.json from drafts/<batchName>
+func writeDraftPreviews(dir string, draft *ItemDraft) {
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("TITLE:           %s\n", draft.Title))
+	sb.WriteString(fmt.Sprintf("PRICE:           $%.2f\n", draft.SuggestedPrice))
+	sb.WriteString(fmt.Sprintf("CATEGORY:        %s (ID: %s)\n", draft.CategoryName, draft.CategoryID))
+	sb.WriteString(fmt.Sprintf("CONDITION:       %s\n\n", draft.Condition))
+	sb.WriteString("ITEM SPECIFICS:\n")
+	for k, v := range draft.ItemSpecifics {
+		sb.WriteString(fmt.Sprintf("  • %s: %s\n", k, v))
+	}
+	sb.WriteString(fmt.Sprintf("\nDESCRIPTION:\n%s\n", draft.Description))
+	_ = os.WriteFile(filepath.Join(dir, "summary.txt"), []byte(sb.String()), 0644)
+
+	var imgHtml strings.Builder
+	for _, img := range draft.Images {
+		imgHtml.WriteString(fmt.Sprintf("<img src='%s' style='max-width:320px; border-radius:8px; border:1px solid #ddd; margin:5px;' />", img))
+	}
+	var specRows strings.Builder
+	for k, v := range draft.ItemSpecifics {
+		specRows.WriteString(fmt.Sprintf("<tr><td style='font-weight:600; padding:6px 12px; background:#f8f9fa; border:1px solid #e9ecef;'>%s</td><td style='padding:6px 12px; border:1px solid #e9ecef;'>%s</td></tr>", k, v))
+	}
+	html := fmt.Sprintf(`<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>%s - GoList Preview</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f0f2f5; padding: 30px; margin: 0; color: #1c1e21; }
+  .card { max-width: 800px; margin: 0 auto; background: white; border-radius: 12px; box-shadow: 0 4px 14px rgba(0,0,0,0.08); overflow: hidden; padding: 28px; }
+  .badge { display: inline-block; padding: 4px 10px; border-radius: 20px; background: #e3f2fd; color: #1976d2; font-weight: bold; font-size: 13px; margin-bottom: 12px; }
+  h1 { font-size: 22px; margin: 0 0 10px; line-height: 1.3; }
+  .price { font-size: 28px; font-weight: bold; color: #2e7d32; margin-bottom: 18px; }
+  .gallery { display: flex; flex-wrap: wrap; margin-bottom: 24px; gap: 10px; }
+  table { width: 100%%; border-collapse: collapse; margin-bottom: 24px; }
+  .desc-box { background: #fafafa; border-radius: 8px; border: 1px solid #eee; padding: 18px; white-space: pre-wrap; line-height: 1.5; font-size: 14px; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="badge">GoList Draft • %s</div>
+  <h1>%s</h1>
+  <div class="price">$%.2f</div>
+  <div class="gallery">%s</div>
+  <h3>Item Specifics</h3>
+  <table>%s</table>
+  <h3>Listing Description</h3>
+  <div class="desc-box">%s</div>
+</div>
+</body>
+</html>`, draft.Title, draft.Status, draft.Title, draft.SuggestedPrice, imgHtml.String(), specRows.String(), draft.Description)
+	_ = os.WriteFile(filepath.Join(dir, "preview.html"), []byte(html), 0644)
+}
+
+// LoadDraft loads draft metadata, checking .metadata/ first, with fallback to legacy batch item.json
 func (bm *BatchManager) LoadDraft(batchName string) (*ItemDraft, error) {
-	draftPath := filepath.Join(bm.DraftsDir(), batchName, "item.json")
-	data, err := os.ReadFile(draftPath)
+	metaPath := filepath.Join(bm.MetadataDir(), batchName+".json")
+	data, err := os.ReadFile(metaPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read draft file %s: %w", draftPath, err)
+		for _, parent := range []string{bm.DraftsDir(), bm.PublishedDir()} {
+			for _, name := range []string{"item.json", ".item.json"} {
+				legacyPath := filepath.Join(parent, batchName, name)
+				if d, e := os.ReadFile(legacyPath); e == nil {
+					data = d
+					err = nil
+					break
+				}
+			}
+			if err == nil {
+				break
+			}
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read draft metadata for %s: %w", batchName, err)
 	}
 	var draft ItemDraft
 	if err := json.Unmarshal(data, &draft); err != nil {
@@ -115,15 +286,24 @@ func (bm *BatchManager) LoadDraft(batchName string) (*ItemDraft, error) {
 	return &draft, nil
 }
 
-// SaveDraft updates item.json in drafts/<batchName>
+// SaveDraft updates draft metadata in .metadata/ and refreshes previews
 func (bm *BatchManager) SaveDraft(batchName string, draft *ItemDraft) error {
-	draftPath := filepath.Join(bm.DraftsDir(), batchName, "item.json")
 	draft.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	data, err := json.MarshalIndent(draft, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(draftPath, data, 0644)
+	metaPath := filepath.Join(bm.MetadataDir(), batchName+".json")
+	if err := os.WriteFile(metaPath, data, 0644); err != nil {
+		return err
+	}
+	for _, parent := range []string{bm.DraftsDir(), bm.PublishedDir()} {
+		batchDir := filepath.Join(parent, batchName)
+		if _, err := os.Stat(batchDir); err == nil {
+			writeDraftPreviews(batchDir, draft)
+		}
+	}
+	return nil
 }
 
 // MarkPublished updates draft status and moves drafts/<batchName> to published/<batchName>
